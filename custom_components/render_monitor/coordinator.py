@@ -3,6 +3,10 @@
 Calls per fast cycle: 1 (services) + per service 2-3 (deploys, events, instances).
 Calls per metrics cycle: per service up to 8 metrics, and 2 log searches for all services
 together, because the logs endpoints allow only 30 requests a minute.
+
+The first cycle (the one Home Assistant's start-up waits for) is a fast cycle only; metrics and
+logs follow in the background. Both parts have a time limit, and after one rate-limit answer
+the remaining per-service, metric and log calls of the cycle are skipped (cached answers stay).
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from homeassistant.util import dt as dt_util
 
 from .advice import build_advice, needs_attention
 from .analysis import HTTP_TYPES, NO_METRICS_TYPES, build_snapshot, logs_by_service, parse_time
-from .api import RenderAuthError, RenderClient, RenderError
+from .api import RenderAuthError, RenderClient, RenderError, RenderRateLimited
 from .const import (
     CONF_METRICS_INTERVAL,
     CONF_OWNER_ID,
@@ -44,6 +48,8 @@ LOG_LINES = 300  # per log search: 3 pages of 100
 RESOLUTION_SECONDS = 300
 PLAN_REFUSAL = "not allowed for plan"  # Render's 400 when the workspace plan has no such metric
 LATENCY_RETRY = timedelta(hours=24)
+FAST_TIMEOUT = 90.0  # seconds for the services list and the per-service reads; then the cycle fails
+METRICS_TIMEOUT = 300.0  # seconds for metrics and logs; then the last answers are kept
 _ID = re.compile(r"\b(srv|crn|tea|usr|dep|evt|dsk)-[0-9a-z]+", re.IGNORECASE)
 
 
@@ -87,6 +93,8 @@ class RenderCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # instance ids created today, per service, as seen across polls: (local day, ids)
         self._instances: dict[str, tuple[str, set[str]]] = {}
         self._raw: dict[tuple[str, str], list[dict[str, Any]] | None] = {}
+        self._first_cycle = True  # set-up waits for this one: no metrics or logs in it
+        self._rate_limited = False  # Render answered 429 in this cycle
 
     @property
     def owner_id(self) -> str:
@@ -103,10 +111,15 @@ class RenderCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _try(self, errors: dict[str, str], what: str, func, *args, **kwargs):
         """One call whose failure is reported on the service instead of failing the cycle."""
         try:
-            return await self._call(func, *args, **kwargs)
+            async with self._semaphore:
+                if self._rate_limited:  # one 429 is enough: no more retries and waits in this cycle
+                    raise RenderRateLimited("Render rate limit reached; skipped until the next cycle")
+                return await func(*args, **kwargs)
         except RenderAuthError:
             raise
         except RenderError as err:
+            if isinstance(err, RenderRateLimited):
+                self._rate_limited = True
             errors[what] = safe_error(err)
             _LOGGER.debug("Render %s failed: %s", what, errors[what])
             return None
@@ -122,22 +135,30 @@ class RenderCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _update(self) -> dict[str, Any]:
         now = dt_util.utcnow()
         day_start = dt_util.as_utc(dt_util.start_of_local_day())
+        self._rate_limited = False
         try:
-            services = self.selected(await self._call(self.client.list_services, self.owner_id))
+            async with asyncio.timeout(FAST_TIMEOUT):
+                services = self.selected(await self._call(self.client.list_services, self.owner_id))
+                fast = await asyncio.gather(*(self._read_service(s, now) for s in services))
         except RenderAuthError:
             raise
         except RenderError as err:
             raise UpdateFailed(safe_error(err)) from err
-
-        fast = await asyncio.gather(*(self._read_service(s, now) for s in services))
+        except TimeoutError as err:
+            raise UpdateFailed(f"Render did not answer within {FAST_TIMEOUT:g} seconds") from err
 
         metrics_due = (
             self.metrics_at is None
             or now - self.metrics_at >= self.metrics_interval
             or any(s["id"] not in self._metrics for s in services if s.get("type") not in NO_METRICS_TYPES)
         )
-        if metrics_due:
-            await self._read_metrics_and_logs(services, now)
+        first, self._first_cycle = self._first_cycle, False
+        if metrics_due and not first:
+            try:
+                async with asyncio.timeout(METRICS_TIMEOUT):
+                    await self._read_metrics_and_logs(services, now)
+            except TimeoutError:
+                self._metrics_timed_out(services, now)
 
         local_tz = dt_util.get_default_time_zone()
         result: dict[str, Any] = {}
@@ -243,6 +264,16 @@ class RenderCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._metrics = metrics
         self._metric_errors = errors
         await self._read_logs([s for s in services if s.get("type") in HTTP_TYPES], start, now)
+        self.metrics_at = now
+
+    def _metrics_timed_out(self, services: list[dict[str, Any]], now: datetime) -> None:
+        """Keep the last answers, say so on each service, and ask again after the metrics interval."""
+        reason = f"no answer within {METRICS_TIMEOUT:g} seconds"
+        _LOGGER.warning("Render metrics and logs: %s; the last answers are kept", reason)
+        for service in services:
+            if service.get("type") not in NO_METRICS_TYPES:
+                self._metrics.setdefault(service["id"], {})
+                self._metric_errors[service["id"]] = reason
         self.metrics_at = now
 
     async def _read_logs(self, services: list[dict[str, Any]], start: datetime, now: datetime) -> None:

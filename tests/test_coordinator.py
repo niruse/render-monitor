@@ -1,6 +1,7 @@
 """Setup with a fake Render client: entities, caching of metrics, errors, new services, diagnostics, card."""
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -11,7 +12,8 @@ from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 from homeassistant.setup import async_setup_component
 
-from custom_components.render_monitor.api import RenderApiError, RenderAuthError
+from custom_components.render_monitor import coordinator as coordinator_module
+from custom_components.render_monitor.api import RenderApiError, RenderAuthError, RenderRateLimited
 from custom_components.render_monitor.diagnostics import async_get_config_entry_diagnostics
 
 from .conftest import API_KEY, API_SERVICE, DOMAIN, OWNER_ID, SITE_SERVICE, WORKER_SERVICE, load, unwrap
@@ -57,7 +59,8 @@ def render():
 
 async def setup(hass, entry):
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    # metrics and logs are read by a background task right after set-up
+    await hass.async_block_till_done(wait_background_tasks=True)
     return entry.runtime_data
 
 
@@ -123,12 +126,12 @@ async def test_metrics_are_cached_between_fast_cycles(hass, utc, render, make_en
     entry = make_entry()
     coordinator = await setup(hass, entry)
     metric_calls, log_calls = render.get_metric.await_count, render.list_logs.await_count
-    assert render.list_services.await_count == 1
+    assert render.list_services.await_count == 2  # set-up, then the background metrics cycle
 
     utc.tick(timedelta(minutes=5))
     await entry.runtime_data.async_refresh()
     await hass.async_block_till_done()
-    assert render.list_services.await_count == 2
+    assert render.list_services.await_count == 3
     assert render.get_metric.await_count == metric_calls  # 5 min < 15 min: cached
     assert render.list_logs.await_count == log_calls
     assert entity(hass, SHOP, "memory_peak").attributes["peak_mb"] == 440
@@ -221,9 +224,10 @@ async def test_refused_key_starts_reauth(hass, utc, render, make_entry, frontend
 async def test_refused_key_in_a_metric_call_also_starts_reauth(hass, utc, render, make_entry, frontend_loaded):
     render.get_metric.side_effect = RenderAuthError("Render rejected the API key (HTTP 401)")
     entry = make_entry()
-    assert not await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
-    assert entry.state is ConfigEntryState.SETUP_ERROR
+    await setup(hass, entry)  # metrics are read after set-up, so the entry itself loads
+    flows = hass.config_entries.flow.async_progress()
+    assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
+    assert await hass.config_entries.async_unload(entry.entry_id)
 
 
 async def test_diagnostics_hide_key_ids_names_and_commits(hass, utc, render, make_entry, frontend_loaded):
@@ -402,4 +406,96 @@ async def test_latency_not_in_plan_is_not_an_error(hass, utc, render, make_entry
     await hass.async_block_till_done()
     assert sum(c.args[0] == "http-latency" for c in render.get_metric.await_args_list) > asked
     assert entity(hass, SHOP, "latency_p95").attributes["not_in_plan"] is None
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+HANG_LIMIT = pytest.mark.timeout(20)  # a test that waits for such a call fails instead of hanging
+
+
+def hanging(freezer=None):
+    """A Render call that never answers. The clock of these tests is frozen, and the event loop's
+    timers follow it: with `freezer` the call moves the clock on, so that a time limit can end it."""
+    async def hang(*args, **kwargs):
+        if freezer is not None:
+            freezer.tick(1)
+        await asyncio.Event().wait()
+    return hang
+
+
+@HANG_LIMIT
+async def test_setup_does_not_wait_for_metrics_and_logs(hass, utc, render, make_entry, frontend_loaded):
+    """Home Assistant's start-up waits for set-up: it must not include the slow metrics and log reads."""
+    render.get_metric.side_effect = hanging()
+    render.list_logs.side_effect = hanging()
+    entry = make_entry()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done()  # background tasks are not waited for, as at start-up
+    assert entry.state is ConfigEntryState.LOADED
+    assert entity(hass, SHOP, "status").state == "live"
+    assert entity(hass, SHOP, "deploys_today").state == "15"
+    assert entity(hass, SHOP, "memory_peak").state == "unknown"  # follows with the metrics
+    assert render.list_logs.await_count == 0
+    assert await hass.config_entries.async_unload(entry.entry_id)  # also stops the waiting background read
+
+
+async def test_metrics_follow_right_after_setup(hass, utc, render, make_entry, frontend_loaded):
+    entry = make_entry()
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert render.get_metric.await_count > 0 and render.list_logs.await_count == 2
+    assert entity(hass, SHOP, "memory_peak").attributes["peak_mb"] == 440
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+@HANG_LIMIT
+async def test_setup_retries_when_render_does_not_answer(hass, utc, render, make_entry, frontend_loaded):
+    render.list_deploys.side_effect = hanging(utc)
+    entry = make_entry()
+    with patch.object(coordinator_module, "FAST_TIMEOUT", 0.05):
+        assert not await hass.config_entries.async_setup(entry.entry_id)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+
+
+@HANG_LIMIT
+async def test_metrics_time_limit_keeps_the_last_answers(hass, utc, render, make_entry, frontend_loaded):
+    entry = make_entry()
+    coordinator = await setup(hass, entry)
+    render.get_metric.side_effect = hanging(utc)
+    utc.tick(timedelta(minutes=15))
+    with patch.object(coordinator_module, "METRICS_TIMEOUT", 0.05):
+        await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert coordinator.last_update_success
+    assert entity(hass, SHOP, "memory_peak").attributes["peak_mb"] == 440  # cached
+    assert "no answer within" in entity(hass, SHOP, "status").attributes["errors"]["metrics"]
+    calls = render.get_metric.await_count
+    utc.tick(timedelta(minutes=5))
+    await coordinator.async_refresh()
+    assert render.get_metric.await_count == calls  # asked again only after the metrics interval
+    assert await hass.config_entries.async_unload(entry.entry_id)
+
+
+async def test_rate_limit_stops_the_rest_of_the_cycle(hass, utc, render, make_entry, frontend_loaded):
+    """One 429 (already retried by the client) must not be followed by a wait for every other call."""
+    entry = make_entry()
+    coordinator = await setup(hass, entry)
+    render.get_metric.reset_mock()
+    render.list_logs.reset_mock()
+    render.get_metric.side_effect = RenderRateLimited("Render rate limit reached on /metrics/memory")
+    utc.tick(timedelta(minutes=15))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    # at most the calls that were already waiting for a free slot when the first answer came
+    assert render.get_metric.await_count == 1
+    assert render.list_logs.await_count == 0
+    assert coordinator.last_update_success
+    assert "rate limit" in entity(hass, SHOP, "status").attributes["errors"]["metrics"]
+    assert entity(hass, SHOP, "memory_peak").attributes["peak_mb"] == 440  # cached series kept
+
+    render.get_metric.side_effect = lambda name, sid, **kw: render.day["metrics"].get(name, []) if sid == SHOP else []
+    utc.tick(timedelta(minutes=15))
+    await coordinator.async_refresh()
+    await hass.async_block_till_done()
+    assert render.list_logs.await_count == 2  # the next cycle reads again
+    assert "metrics" not in (entity(hass, SHOP, "status").attributes["errors"] or {})
     assert await hass.config_entries.async_unload(entry.entry_id)

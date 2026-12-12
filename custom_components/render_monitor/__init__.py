@@ -61,6 +61,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: RenderConfigEntry) -> bo
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
+    # The first refresh above is the fast part only, so start-up never waits for metrics and logs.
+    entry.async_create_background_task(
+        hass, coordinator.async_refresh(), f"{DOMAIN} first metrics and logs", eager_start=False
+    )
     return True
 
 
