@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.typing import ConfigType
 
@@ -59,6 +60,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: RenderConfigEntry) -> bo
     coordinator = RenderCoordinator(hass, entry, client)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
+    _remove_stale_devices(hass, entry, coordinator)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(_async_reload))
     # The first refresh above is the fast part only, so start-up never waits for metrics and logs.
@@ -66,6 +68,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: RenderConfigEntry) -> bo
         hass, coordinator.async_refresh(), f"{DOMAIN} first metrics and logs", eager_start=False
     )
     return True
+
+
+def _monitored(coordinator: RenderCoordinator) -> set[str]:
+    return set((coordinator.data or {}).get("services") or {})
+
+
+def _remove_stale_devices(hass: HomeAssistant, entry: RenderConfigEntry, coordinator: RenderCoordinator) -> None:
+    """Drop the devices of services that are no longer monitored (unticked in the options, or deleted at Render).
+
+    Only here, right after set-up read the services list successfully, never on a later cycle. An empty
+    list removes nothing: a leftover can then be deleted by hand (async_remove_config_entry_device).
+    """
+    monitored = _monitored(coordinator)
+    if not monitored:
+        return
+    registry = dr.async_get(hass)
+    for device in dr.async_entries_for_config_entry(registry, entry.entry_id):
+        ours = {ident[1] for ident in device.identifiers if ident[0] == DOMAIN}
+        if ours and not ours & monitored:
+            registry.async_update_device(device.id, remove_config_entry_id=entry.entry_id)
+
+
+async def async_remove_config_entry_device(
+    hass: HomeAssistant, entry: RenderConfigEntry, device: dr.DeviceEntry
+) -> bool:
+    """The Delete button of a device: allowed only for a service that is not monitored now."""
+    monitored = _monitored(entry.runtime_data)
+    return not any(ident[0] == DOMAIN and ident[1] in monitored for ident in device.identifiers)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: RenderConfigEntry) -> bool:

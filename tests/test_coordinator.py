@@ -180,6 +180,77 @@ async def test_removed_service_becomes_unavailable(hass, utc, render, make_entry
     assert await hass.config_entries.async_unload(entry.entry_id)
 
 
+def device(hass, sid):
+    return dr.async_get(hass).async_get_device(identifiers={(DOMAIN, sid)})
+
+
+async def test_unticked_service_loses_its_device(hass, utc, render, make_entry, frontend_loaded):
+    entry = make_entry()
+    await setup(hass, entry)
+    registry = er.async_get(hass)
+    kept = device(hass, SHOP)
+    kept_entities = {e.unique_id: e.entity_id for e in er.async_entries_for_device(registry, kept.id)}
+    assert device(hass, API_SERVICE) and kept_entities
+
+    hass.config_entries.async_update_entry(entry, options={**entry.options, "services": [SHOP]})  # reloads
+    await hass.async_block_till_done(wait_background_tasks=True)
+
+    assert entry.state is ConfigEntryState.LOADED
+    for sid in (API_SERVICE, SITE_SERVICE, WORKER_SERVICE):
+        assert device(hass, sid) is None
+    assert not [e for e in registry.entities.values() if not e.unique_id.startswith(SHOP)]
+    assert device(hass, SHOP).id == kept.id
+    assert {e.unique_id: e.entity_id for e in er.async_entries_for_device(registry, kept.id)} == kept_entities
+    assert entity(hass, SHOP, "status").state == "live"
+
+
+async def test_service_deleted_at_render_loses_its_device_on_reload(hass, utc, render, make_entry, frontend_loaded):
+    entry = make_entry()
+    await setup(hass, entry)
+    render.services = [s for s in render.services if s["id"] != SHOP]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert device(hass, SHOP)  # a running integration only makes it unavailable
+
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert device(hass, SHOP) is None
+    assert device(hass, API_SERVICE)
+
+
+async def test_empty_or_failed_services_list_removes_no_device(hass, utc, render, make_entry, frontend_loaded):
+    entry = make_entry()
+    await setup(hass, entry)
+    everything = list(render.services)
+
+    render.services = []
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert device(hass, SHOP) and device(hass, API_SERVICE)
+
+    render.services = everything
+    render.list_services.side_effect = RenderApiError(503, "/services")
+    await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done(wait_background_tasks=True)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert device(hass, SHOP) and device(hass, API_SERVICE)
+
+
+async def test_device_can_be_deleted_by_hand_only_when_not_monitored(hass, utc, render, make_entry, frontend_loaded):
+    from custom_components.render_monitor import async_remove_config_entry_device
+
+    entry = make_entry()
+    await setup(hass, entry)
+    shop = device(hass, SHOP)
+    assert await async_remove_config_entry_device(hass, entry, shop) is False
+
+    render.services = [s for s in render.services if s["id"] != SHOP]
+    await entry.runtime_data.async_refresh()
+    await hass.async_block_till_done()
+    assert await async_remove_config_entry_device(hass, entry, shop) is True
+    assert await async_remove_config_entry_device(hass, entry, device(hass, API_SERVICE)) is False
+
+
 async def test_one_failed_call_is_shown_on_its_service(hass, utc, render, make_entry, frontend_loaded):
     render.list_events.side_effect = RenderApiError(503, f"/services/{API_SERVICE}/events")
     entry = make_entry()
