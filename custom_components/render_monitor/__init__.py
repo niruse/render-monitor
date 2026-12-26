@@ -70,8 +70,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: RenderConfigEntry) -> bo
     return True
 
 
-def _monitored(coordinator: RenderCoordinator) -> set[str]:
-    return set((coordinator.data or {}).get("services") or {})
+def _monitored(coordinator: RenderCoordinator | None) -> set[str]:
+    return set((getattr(coordinator, "data", None) or {}).get("services") or {})
 
 
 def _remove_stale_devices(hass: HomeAssistant, entry: RenderConfigEntry, coordinator: RenderCoordinator) -> None:
@@ -93,8 +93,12 @@ def _remove_stale_devices(hass: HomeAssistant, entry: RenderConfigEntry, coordin
 async def async_remove_config_entry_device(
     hass: HomeAssistant, entry: RenderConfigEntry, device: dr.DeviceEntry
 ) -> bool:
-    """The Delete button of a device: allowed only for a service that is not monitored now."""
-    monitored = _monitored(entry.runtime_data)
+    """The Delete button of a device: allowed only for a service that is not monitored now.
+
+    An entry that is not loaded monitors nothing; a device deleted then comes back at set-up if its
+    service is still monitored.
+    """
+    monitored = _monitored(getattr(entry, "runtime_data", None))
     return not any(ident[0] == DOMAIN and ident[1] in monitored for ident in device.identifiers)
 
 

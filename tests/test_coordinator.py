@@ -236,6 +236,12 @@ async def test_empty_or_failed_services_list_removes_no_device(hass, utc, render
     assert device(hass, SHOP) and device(hass, API_SERVICE)
 
 
+def make_entry_unloaded():
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    return MockConfigEntry(domain=DOMAIN, data={}, unique_id="tea-00000000000000000009")
+
+
 async def test_device_can_be_deleted_by_hand_only_when_not_monitored(hass, utc, render, make_entry, frontend_loaded):
     from custom_components.render_monitor import async_remove_config_entry_device
 
@@ -249,6 +255,10 @@ async def test_device_can_be_deleted_by_hand_only_when_not_monitored(hass, utc, 
     await hass.async_block_till_done()
     assert await async_remove_config_entry_device(hass, entry, shop) is True
     assert await async_remove_config_entry_device(hass, entry, device(hass, API_SERVICE)) is False
+
+    assert await hass.config_entries.async_unload(entry.entry_id)
+    never_loaded = make_entry_unloaded()
+    assert await async_remove_config_entry_device(hass, never_loaded, shop) is True
 
 
 async def test_one_failed_call_is_shown_on_its_service(hass, utc, render, make_entry, frontend_loaded):
