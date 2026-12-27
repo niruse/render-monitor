@@ -56,6 +56,10 @@ Navigate to **Settings > Devices & services > Add integration > Render Monitor**
 and the **Metrics read interval** (default 15 minutes, minimum 5) can be changed. Metrics and
 logs are retained between reads.
 
+A service that is unticked in the options, or deleted at Render, loses its device and entities the
+next time the integration is set up (saving the options, a reload or a restart). Until then its
+entities are unavailable, and the device can also be deleted by hand from its device page.
+
 When Home Assistant starts, only the status, deploys and restarts are read before the entities
 appear; metrics and logs follow in the background, so their sensors show a value a moment later.
 A read that Render does not answer in time is abandoned and tried again at the next interval.
